@@ -524,7 +524,6 @@ pub struct CopyDurableArtifact {
     pub target_sandbox_id: SandboxId,
     pub source_storage_uri: String,
     pub destination_storage_uri: String,
-    pub disk_storage_class: Option<pplx_space_sbx_mgr_client::proto::ForkDiskStorageClass>,
 }
 
 /// Substrate-synthesized inventory row. The direct substrate never produces
@@ -761,9 +760,6 @@ pub enum DurableSnapshotError {
     Backpressure,
     #[error("node-api durable snapshot creation error: {0}")]
     NodeRpc(#[source] tonic::Status),
-    /// The worker published a copy without verifying the requested class.
-    #[error("durable snapshot response did not verify the requested storage class")]
-    StorageClassUnverified,
     #[error(transparent)]
     Substrate(#[from] SubstrateError),
 }
