@@ -115,7 +115,6 @@ pub(super) async fn start(
 /// Why a start in `a_start_that_does_not_verify_never_launches` must not launch.
 #[derive(Clone, Copy, Debug)]
 enum Refusal {
-    NoAssignment,
     Unavailable,
     /// The sweep matched the slot while idle; the lease's own readback mismatches.
     MatchedIdleThenMismatched,
@@ -128,7 +127,8 @@ enum Refusal {
     BindingEnded,
 }
 
-// Catches a start launched without a usable assignment, on an idle slot's
+// Catches a start launched on an unreadable record or an ended binding, even
+// before any acceptance, on an idle slot's
 // earlier result, on a readback that mismatched, was inconclusive or never
 // ran, or for an occupant or namespace other than the launch's own; a refusal
 // not counted once by its reason, such as an ended binding's, a refusal that
@@ -138,7 +138,6 @@ enum Refusal {
 async fn a_start_that_does_not_verify_never_launches() {
     use Refusal::*;
     for case in [
-        NoAssignment,
         Unavailable,
         MatchedIdleThenMismatched,
         Inconclusive,
@@ -148,8 +147,9 @@ async fn a_start_that_does_not_verify_never_launches() {
         BindingEnded,
     ] {
         let fault = matches!(case, Inconclusive).then_some(Fault::Unlistable);
-        // Unaccepted where a delivery must commit and run a pass.
-        let unaccepted = matches!(case, NoAssignment | MatchedIdleThenMismatched);
+        // Unaccepted where a delivery must commit and run a pass, or an
+        // ended binding must refuse before any acceptance.
+        let unaccepted = matches!(case, MatchedIdleThenMismatched | BindingEnded);
         let accepted = (!unaccepted).then_some(12);
         let mut bound = bind_all(fault, accepted).await;
         if let MatchedIdleThenMismatched = case {
@@ -163,7 +163,7 @@ async fn a_start_that_does_not_verify_never_launches() {
         let mut link = bound.host.link(0);
         let binding = bound.service.firewall_sync.clone().unwrap();
         match case {
-            NoAssignment | Inconclusive => {}
+            Inconclusive => {}
             Unavailable => {
                 make_unavailable(&bound.service.firewall_sync.clone().unwrap().assignments);
             }
@@ -188,7 +188,6 @@ async fn a_start_that_does_not_verify_never_launches() {
         let capture = capture_counters_guard();
         let refused = start(&bound.service, &lease, &link).await.unwrap_err();
         let reason = match case {
-            NoAssignment => "no_assignment",
             Unavailable => "store_unavailable",
             OtherNamespace => "other_namespace",
             BindingEnded => "binding_ended",
@@ -231,6 +230,23 @@ async fn a_start_that_does_not_verify_never_launches() {
             );
         }
     }
+}
+
+// Catches a start refused, counted or applied before any assignment is
+// accepted, or one that frees the order before its launch, so a first
+// acceptance could land between its read and its launch.
+#[tokio::test]
+async fn a_start_before_any_acceptance_launches_unchecked() {
+    let mut bound = bind_all(None, None).await;
+    let lease = pooled(&bound.service).await;
+    let launched = launcher(&mut bound, &lease, acknowledged);
+    let capture = capture_counters_guard();
+    start(&bound.service, &lease, &bound.host.link(0))
+        .await
+        .unwrap();
+    assert_eq!(counted(capture), []);
+    assert_eq!(*launched.lock().unwrap(), [(None, None, true)]);
+    assert_eq!(bound.host.calls(), []);
 }
 
 /// The count and tags of each launch refusal `capture` counted.
