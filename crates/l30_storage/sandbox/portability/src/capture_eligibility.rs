@@ -5,10 +5,10 @@ use pplx_space_sandbox_model::SandboxLifecycle;
 use pplx_space_snapshot_model::ArtifactOrigin;
 
 use crate::capture_order::{
-    self, FULL_CAPTURES, Newest, Ranks, capture_rank_where, capture_rank_where_with_ready,
-    newer_suspend_capture, not_failed_retry_of, suspend_captures, unordered_capture_order,
+    self, FULL_CAPTURES, LIVE_CAPTURE, Newest, Ranks, capture_rank_where,
+    capture_rank_where_with_ready, newer_suspend_capture, not_failed_retry_of, suspend_captures,
+    unordered_capture_order,
 };
-use crate::pinnable;
 use crate::{
     SuspendRevertEligibility, capture_rank, capture_registered_at,
     current_suspend_origin_marker_snapshot_ready_with_guards,
@@ -229,7 +229,7 @@ pub fn snapshot_is_live_capture_restore_source(
                              AND ({shadow_captured} > {captured} \
                                   OR ({shadow_captured} = {captured} \
                                       AND NOT ({snapshot_alias}.local_artifact_id IS NOT NULL \
-                                               AND shadow.local_artifact_id = {snapshot_alias}.local_artifact_id \
+                                               AND shadow.local_artifact_id IS NOT DISTINCT FROM {snapshot_alias}.local_artifact_id \
                                                AND shadow.artifact_kind IS NOT DISTINCT FROM {snapshot_alias}.artifact_kind) \
                                       AND ((shadow.local_artifact_id IS NOT NULL \
                                             AND ({snapshot_alias}.local_artifact_id IS NULL \
@@ -403,6 +403,7 @@ pub fn restore_retry_suspended_revert_capture_exists(sandbox_alias: &str) -> Str
 /// `restoring` row aliased as `sandbox_alias` to `suspended` would forfeit the
 /// pre-claim source window that still protects its restore retry.
 pub fn restore_revert_forfeits_source_window(sandbox_alias: &str) -> String {
+    let suspend = ArtifactOrigin::Suspend.as_str();
     let pin_pre_claim = restore_pin_predates_claim(sandbox_alias);
     let suspended_safe = restore_retry_suspended_revert_capture_exists(sandbox_alias);
     let retry_ready = restore_retry_source_capture_exists(sandbox_alias);
@@ -426,6 +427,8 @@ pub fn restore_revert_forfeits_source_window(sandbox_alias: &str) -> String {
                                        AND post_claim.local_artifact_id IS NOT NULL \
                                        AND prior_attempt.local_artifact_id = post_claim.local_artifact_id \
                                        AND prior_attempt.artifact_kind = post_claim.artifact_kind \
+                                       AND COALESCE(prior_attempt.artifact_origin, '{suspend}') =\
+                                           COALESCE(post_claim.artifact_origin, '{suspend}') \
                                        AND {prior_before_claim})))))"
     )
 }
@@ -550,7 +553,7 @@ pub fn newest_full_capture_unambiguous(sandbox_alias: &str) -> String {
                      AND tied.type = 'full' AND tied.state = 'ready' AND tied.id <> source.id \
                      AND {tied_cap} = {src_cap} AND {tied_rank} IS NOT DISTINCT FROM {source_rank} \
                      AND NOT (source.local_artifact_id IS NOT NULL \
-                              AND tied.local_artifact_id = source.local_artifact_id \
+                              AND tied.local_artifact_id IS NOT DISTINCT FROM source.local_artifact_id \
                               AND tied.artifact_kind IS NOT DISTINCT FROM source.artifact_kind))))"
     )
 }
@@ -762,13 +765,37 @@ pub fn snapshot_durable_copy_exists(sandbox_alias: &str) -> String {
     let unordered = unordered_capture_order();
     let ordered = ordered_unpinned_copy(sandbox_alias);
     let released = released_unpinned_copy(sandbox_alias);
-    let pinnable = pinnable::pinnable_in_capture_order("sn");
+    let pinnable = durable_pinnable_copy("sn");
     durable_copy_exists_where(
         sandbox_alias,
         &format!(
             "((sn.artifact_origin IS NULL OR sn.artifact_origin = '{suspend}') \
               AND ({pinnable} OR (NOT {unordered} AND ({ordered} OR {released}))))"
         ),
+    )
+}
+
+/// [`crate::pinnable_suspend_capture`]'s capture-order check for a `capture_order`
+/// row `row_alias` already joined to a live `snapshot_storage_locations` row in
+/// [`durable_copy_exists_where`], avoiding a second `snapshot_storage_locations`
+/// `EXISTS` under an `OR` that Postgres can plan as a hashed `Seq Scan`.
+fn durable_pinnable_copy(row_alias: &str) -> String {
+    let suspend = ArtifactOrigin::Suspend.as_str();
+    let outranked = capture_order::outranked_or_followed_by_execution(row_alias, LIVE_CAPTURE);
+    format!(
+        "({row_alias}.local_artifact_id IS NOT NULL \
+          AND {row_alias}.artifact_kind = 'full' \
+          AND {row_alias}.artifact_origin = '{suspend}' \
+          AND NOT {outranked} \
+          AND NOT EXISTS ( \
+              SELECT 1 FROM capture_order pinnable_later \
+               WHERE (pinnable_later.artifact_origin IS NULL \
+                      OR pinnable_later.artifact_origin = '{suspend}') \
+                 AND pinnable_later.local_artifact_id IS DISTINCT FROM {row_alias}.local_artifact_id \
+                 AND pinnable_later.rank IS NOT DISTINCT FROM {row_alias}.rank \
+                 AND pinnable_later.state <> 'failed' \
+                 AND pinnable_later.registered_at > {row_alias}.registered_at \
+          ))"
     )
 }
 

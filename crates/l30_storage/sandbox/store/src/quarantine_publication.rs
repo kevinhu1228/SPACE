@@ -19,9 +19,10 @@ use std::sync::LazyLock;
 
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_portability::{
-    current_suspend_origin_marker_snapshot_ready, exact_marker_snapshot_backup_current,
-    node_published_suspend_evidence, pre_quarantine_suspend_snapshot_current,
-    started_suspend_revert_eligibility, suspended_projection_lifecycle_eligible_with_node_evidence,
+    current_suspend_origin_marker_snapshot_ready, exact_marker_capture_backup_current,
+    node_published_suspend_evidence, pre_quarantine_suspend_capture_current,
+    started_suspend_finalize_eligibility,
+    suspended_projection_lifecycle_eligible_with_node_evidence,
 };
 use pplx_space_sql_locator::sql;
 use sqlx::types::{Json, JsonValue};
@@ -114,14 +115,15 @@ pub struct SuspendedProjectionBinds {
 }
 
 fn suspended_projection_candidates_query() -> String {
-    let eligibility = started_suspend_revert_eligibility("s");
+    // Finalizing records the node's suspend; it chooses no restore source.
+    let eligibility = started_suspend_finalize_eligibility("s");
     let clear_marker = eligibility.clear_marker;
     let eligible = eligibility.eligible;
     // Recovery may retire only the active execution whose generation the node
     // cleaned. The caller holds the sandbox row lock through finalization.
-    let recovery_marker_current = exact_marker_snapshot_backup_current("s");
+    let recovery_marker_current = exact_marker_capture_backup_current("s");
     let pre_quarantine_snapshot_current =
-        pre_quarantine_suspend_snapshot_current("s", "recovered_snapshot", "qs.entered_at");
+        pre_quarantine_suspend_capture_current("s", "recovered_snapshot", "qs.entered_at");
     let committed_suspend_marker_current = current_suspend_origin_marker_snapshot_ready("s");
     let committed_suspend_evidence = format!(
         "input.current_local_artifact_id = s.current_local_artifact_id\n\

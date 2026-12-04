@@ -50,9 +50,10 @@ use pplx_space_k8s_ids::PodUid;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxLifecycleParseError};
 use pplx_space_sandbox_portability::{
-    fresh_ready_snapshot_exists, inflight_suspend_upload_exists,
-    recoverable_suspend_snapshot_exists, restore_retry_source_snapshot_exists,
-    restore_retry_suspended_revert_snapshot_exists,
+    fresh_ready_capture_exists, inflight_suspend_upload_exists,
+    recoverable_suspend_snapshot_exists, restore_pinnable_pre_claim_capture_exists,
+    restore_retry_pinnable_revert_snapshot_exists, restore_retry_source_capture_exists,
+    restore_retry_suspended_revert_capture_exists,
 };
 use pplx_space_sandbox_routability::{
     routable_execution_or_non_k8s, routable_k8s_execution_exists,
@@ -111,11 +112,11 @@ const REVERT_EPISODE_DEADLINE: EpisodeDeadlineBinds = EpisodeDeadlineBinds {
 /// The check reads the IP the execution holds now: one whose pod was replaced
 /// has none again, and its new pod starts the load over. It also requires the
 /// revert's own snapshot proof
-/// ([`restore_retry_suspended_revert_snapshot_exists`]) and the restore-source
-/// proof the sweep's decision reverts on
-/// ([`restore_retry_source_snapshot_exists`]): the deadline exists to revert,
-/// and a row that can't be reverted keeps the owner guards rather than being
-/// listed for a fail its owner guards then refuse every tick.
+/// ([`restore_retry_suspended_revert_capture_exists`] and
+/// [`restore_retry_source_capture_exists`], or
+/// [`restore_retry_pinnable_revert_snapshot_exists`]): the deadline exists to
+/// revert, and a row that can't be reverted keeps the owner guards rather than
+/// being listed for a fail its owner guards then refuse every tick.
 ///
 /// Only a Kubernetes row has a pod IP to wait for. Any other substrate's
 /// `restoring` row has no Kubernetes execution at all, which would read as
@@ -141,8 +142,9 @@ fn restoring_episode_overdue(binds: EpisodeDeadlineBinds) -> String {
         deadline,
         kubernetes,
     } = binds;
-    let revert_safe_snapshot = restore_retry_suspended_revert_snapshot_exists("sandboxes");
-    let source_snapshot = restore_retry_source_snapshot_exists("sandboxes");
+    let revert_safe_snapshot = restore_retry_suspended_revert_capture_exists("sandboxes");
+    let source_snapshot = restore_retry_source_capture_exists("sandboxes");
+    let pinnable_revert_snapshot = restore_retry_pinnable_revert_snapshot_exists("sandboxes");
     format!(
         "({deadline}::BIGINT IS NOT NULL
                      AND sandboxes.managed_by = {kubernetes}
@@ -155,8 +157,8 @@ fn restoring_episode_overdue(binds: EpisodeDeadlineBinds) -> String {
                             AND ip.active
                             AND ip.pod_ip IS NOT NULL
                      )
-                     AND {revert_safe_snapshot}
-                     AND {source_snapshot})"
+                     AND (({revert_safe_snapshot} AND {source_snapshot})
+                          OR {pinnable_revert_snapshot}))"
     )
 }
 
@@ -409,15 +411,17 @@ const LIST_EPISODE_DEADLINE: EpisodeDeadlineBinds = EpisodeDeadlineBinds {
 ///   sweeper must treat the pre-restore source as recoverable without treating
 ///   that late branch as a safe suspended restore source.
 /// * every other lifecycle — placement-freshness
-///   (`fresh_ready_snapshot_exists`). The fact is diagnostic only there: the
+///   ([`fresh_ready_capture_exists`]). The fact is diagnostic only there: the
 ///   decision table never reverts a non-`restoring` row, because a backup
 ///   matched by the never-cleared-on-wake artifact pointer is the previous
 ///   suspend cycle's bytes (see the sweeper's `classify::decide`).
 fn ready_snapshot_predicate(lifecycle: SandboxLifecycle) -> String {
     if lifecycle == SandboxLifecycle::Restoring {
-        restore_retry_source_snapshot_exists("sandboxes")
+        let source_snapshot = restore_retry_source_capture_exists("sandboxes");
+        let pinnable_pre_claim = restore_pinnable_pre_claim_capture_exists("sandboxes");
+        format!("({source_snapshot} OR {pinnable_pre_claim})")
     } else {
-        fresh_ready_snapshot_exists("sandboxes")
+        fresh_ready_capture_exists("sandboxes")
     }
 }
 
@@ -1024,7 +1028,8 @@ where
 /// select; the converge CAS never does, since only a restore that reached a
 /// pod IP can converge.
 pub(crate) fn revert_to_suspended_query() -> String {
-    let ready_snapshot = restore_retry_suspended_revert_snapshot_exists("sandboxes");
+    let ready_snapshot = restore_retry_suspended_revert_capture_exists("sandboxes");
+    let pinnable_revert_snapshot = restore_retry_pinnable_revert_snapshot_exists("sandboxes");
     let ownership_guards = restoring_ownership_guards("$3", Some(REVERT_EPISODE_DEADLINE));
     format!(
         "UPDATE sandboxes
@@ -1034,7 +1039,7 @@ pub(crate) fn revert_to_suspended_query() -> String {
             AND lifecycle = $2
             AND lifecycle = 'restoring'
             AND lifecycle_changed_at < NOW() - make_interval(secs => $3::BIGINT)
-            AND ({ready_snapshot}){ownership_guards}
+            AND ({ready_snapshot} OR {pinnable_revert_snapshot}){ownership_guards}
             AND id = $4
           RETURNING {LIFECYCLE_WRITE_TOKEN}"
     )
@@ -1045,7 +1050,8 @@ pub(crate) fn revert_to_suspended_query() -> String {
 /// placement clock stay, and the cleanup that follows retires the execution
 /// under the candidate's fence, refusing a pod that came up since.
 fn revert_to_suspended_lifecycle_only_query() -> String {
-    let ready_snapshot = restore_retry_suspended_revert_snapshot_exists("sandboxes");
+    let ready_snapshot = restore_retry_suspended_revert_capture_exists("sandboxes");
+    let pinnable_revert_snapshot = restore_retry_pinnable_revert_snapshot_exists("sandboxes");
     let ownership_guards = restoring_ownership_guards("$3", Some(REVERT_EPISODE_DEADLINE));
     format!(
         "UPDATE sandboxes
@@ -1054,7 +1060,7 @@ fn revert_to_suspended_lifecycle_only_query() -> String {
             AND lifecycle = $2
             AND lifecycle = 'restoring'
             AND lifecycle_changed_at < NOW() - make_interval(secs => $3::BIGINT)
-            AND ({ready_snapshot}){ownership_guards}
+            AND ({ready_snapshot} OR {pinnable_revert_snapshot}){ownership_guards}
             AND id = $4
           RETURNING {LIFECYCLE_WRITE_TOKEN}"
     )
@@ -1236,7 +1242,8 @@ pub async fn undo_revert_to_suspended(
 /// * no **active** execution — a restore attempt that already created its
 ///   claim/pod is in flight and owns the row, even before a node is assigned;
 /// * no snapshot in the restore-retry source window
-///   (`restore_retry_source_snapshot_exists`, the planner's own selector);
+///   ([`restore_retry_source_capture_exists`] or
+///   [`restore_pinnable_pre_claim_capture_exists`]);
 /// * no in-flight suspend upload (`inflight_suspend_upload_exists`) — the
 ///   race guard `mark_sandbox_lost` uses: a `creating` snapshot may finalize
 ///   `ready` moments later and make the row restorable;
@@ -1268,7 +1275,8 @@ pub async fn undo_revert_to_suspended(
 /// the minimum placement age in seconds (`BIGINT`), which the calling
 /// statement must bind there.
 fn unrestorable_restoring_guards() -> String {
-    let source_snapshot = restore_retry_source_snapshot_exists("sandboxes");
+    let source_snapshot = restore_retry_source_capture_exists("sandboxes");
+    let pinnable_pre_claim = restore_pinnable_pre_claim_capture_exists("sandboxes");
     let inflight_upload = inflight_suspend_upload_exists("sandboxes");
     format!(
         "AND sandboxes.lifecycle = 'restoring'
@@ -1288,6 +1296,7 @@ fn unrestorable_restoring_guards() -> String {
                    AND ske.k8s_node_name IS NOT NULL
             )
             AND NOT {source_snapshot}
+            AND NOT {pinnable_pre_claim}
             AND NOT {inflight_upload}
             AND sandboxes.placement_changed_at IS NOT NULL
             AND sandboxes.placement_changed_at < NOW() - make_interval(secs => $2::BIGINT)"

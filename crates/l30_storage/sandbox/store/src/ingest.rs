@@ -191,6 +191,22 @@ pub struct SuspendedFinalizationCandidate {
     pub published_execution_identity: Option<PublishedExecutionIdentity>,
 }
 
+/// One sandbox the caller selected for capture-aware suspended finalization.
+#[derive(Debug)]
+pub struct SuspendedCaptureFinalizationCandidate {
+    pub sandbox_id: SandboxId,
+    pub clear_marker: bool,
+    pub published_artifact: Option<PublishedSuspendArtifact>,
+    pub published_execution_identity: Option<PublishedExecutionIdentity>,
+    /// The full suspend artifact the caller proved is the capture this suspend
+    /// left (`pplx_space_sandbox_portability::suspend_snapshot_is_current_capture`).
+    /// When there's no published artifact, the row is pinned to it instead of
+    /// keeping or clearing its pin. Unlike a published artifact, it doesn't
+    /// require the active execution to match a published identity: the
+    /// capture's ready backup is the evidence.
+    pub captured_artifact: Option<LocalArtifactId>,
+}
+
 /// Finalize the selected rows as `suspended`, returning each finalized row
 /// with its `clear_marker`. **Observed projection**: a node reported the
 /// sandbox suspended, or reported its suspend backup ready.
@@ -198,18 +214,19 @@ pub struct SuspendedFinalizationCandidate {
 /// One statement retires the active execution, resets open port exposures
 /// to pending and leaves the row `suspended` and unplaced, backfilling its
 /// target node from its active node, with the artifact marker published,
-/// cleared or kept. A candidate with a published artifact finalizes only
-/// when its active execution is the exact one the node published from
-/// ([`node_published_execution_identity_matches`]); one without finalizes
-/// whatever its execution, or with none, as a Direct row has.
+/// set to the proven captured artifact, cleared or kept. A candidate with a
+/// published artifact finalizes only when its active execution is the exact
+/// one the node published from ([`node_published_execution_identity_matches`]);
+/// one without finalizes whatever its execution, or with none, as a Direct row
+/// has.
 ///
 /// The statement checks no lifecycle, node or substrate of its own: it
 /// relies on the caller's candidate selection, which holds the row locks
 /// (`FOR UPDATE OF s`) in the same transaction. The caller must pass its open
 /// transaction.
-pub async fn finalize_suspended<C>(
+pub async fn finalize_suspended_with_captures<C>(
     tx: &mut C,
-    candidates: &[SuspendedFinalizationCandidate],
+    candidates: &[SuspendedCaptureFinalizationCandidate],
 ) -> Result<Vec<(SandboxId, bool)>, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
@@ -276,6 +293,10 @@ where
                 .map(|identity| identity.pod_uid_was_missing)
         })
         .collect::<Vec<_>>();
+    let captured_artifact_ids = candidates
+        .iter()
+        .map(|candidate| candidate.captured_artifact.map(LocalArtifactId::as_uuid))
+        .collect::<Vec<_>>();
     /// Built once: every input is a literal or a bind placeholder.
     static FINALIZATION_QUERY: LazyLock<String> = LazyLock::new(|| {
         let exact_execution_identity = node_published_execution_identity_matches(
@@ -289,12 +310,12 @@ where
              SELECT *
                FROM UNNEST(
                    $1::UUID[], $2::BOOL[], $3::UUID[], $4::TEXT[], $5::TEXT[],
-                   $6::BIGINT[], $7::TEXT[], $8::BOOL[]
+                   $6::BIGINT[], $7::TEXT[], $8::BOOL[], $9::UUID[]
                ) AS candidate(
                    id, clear_marker, published_artifact_id,
                    published_artifact_kind, published_artifact_origin,
                    published_execution_generation, published_pod_uid,
-                   published_pod_uid_was_missing
+                   published_pod_uid_was_missing, captured_artifact_id
                )
          ),
          retired_execution AS (
@@ -345,16 +366,19 @@ where
                     target_node_id = COALESCE(s.target_node_id, s.active_node_id),
                     current_local_artifact_id = CASE
              WHEN candidate.published_artifact_id IS NOT NULL THEN candidate.published_artifact_id
+             WHEN candidate.captured_artifact_id IS NOT NULL THEN candidate.captured_artifact_id
              WHEN candidate.clear_marker THEN NULL
              ELSE s.current_local_artifact_id
          END,
          current_local_artifact_kind = CASE
              WHEN candidate.published_artifact_id IS NOT NULL THEN candidate.published_artifact_kind
+             WHEN candidate.captured_artifact_id IS NOT NULL THEN 'full'
              WHEN candidate.clear_marker THEN NULL
              ELSE s.current_local_artifact_kind
          END,
          current_local_artifact_origin = CASE
              WHEN candidate.published_artifact_id IS NOT NULL THEN candidate.published_artifact_origin
+             WHEN candidate.captured_artifact_id IS NOT NULL THEN 'suspend'
              WHEN candidate.clear_marker THEN NULL
              ELSE s.current_local_artifact_origin
          END
@@ -373,9 +397,33 @@ where
             .bind(&published_execution_generations)
             .bind(&published_pod_uids)
             .bind(&published_pod_uids_were_missing)
+            .bind(&captured_artifact_ids)
             .fetch_all(tx.into_sqlx())
             .await?,
     )
+}
+
+/// Finalize the selected rows as `suspended`, returning each finalized row
+/// with its `clear_marker`. Delegates to [`finalize_suspended_with_captures`].
+/// The caller must pass its open transaction.
+pub async fn finalize_suspended<C>(
+    tx: &mut C,
+    candidates: &[SuspendedFinalizationCandidate],
+) -> Result<Vec<(SandboxId, bool)>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let mapped = candidates
+        .iter()
+        .map(|candidate| SuspendedCaptureFinalizationCandidate {
+            sandbox_id: candidate.sandbox_id,
+            clear_marker: candidate.clear_marker,
+            published_artifact: candidate.published_artifact.clone(),
+            published_execution_identity: candidate.published_execution_identity.clone(),
+            captured_artifact: None,
+        })
+        .collect::<Vec<_>>();
+    finalize_suspended_with_captures(tx, &mapped).await
 }
 
 /// Converge the publisher's `restoring` rows it published `started` to

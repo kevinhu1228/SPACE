@@ -68,6 +68,53 @@ async fn insert_ready_backups(pool: &PgPool, sandbox_ids: &[Uuid], node: Uuid) -
     Ok(())
 }
 
+/// An unpinned row with unordered history stays out of the give-up claim while
+/// it has an identity-carrying suspend capture an operator can pin, whereas one
+/// whose captures carry no artifact identity cannot be pinned or restored and
+/// is claimed alongside rows with no durable copy.
+#[tokio::test(flavor = "current_thread")]
+async fn the_claim_leaves_out_only_an_unordered_history_an_operator_can_pin() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node = Uuid::now_v7();
+    let pinnable = insert_suspended_rows(pool, node, 1).await?;
+    let unpinnable = insert_suspended_rows(pool, node, 1).await?;
+    let both: Vec<Uuid> = pinnable.iter().chain(&unpinnable).copied().collect();
+    insert_ready_backups(pool, &both, node).await?;
+    sqlx::query(sql!(
+        "UPDATE snapshots SET generation = 5, timestamp = NOW() - INTERVAL '20 minutes'
+          WHERE sandbox_id = ANY($1)"
+    ))
+    .bind(&both)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE snapshots
+            SET local_artifact_id = space_uuid_v7(), artifact_kind = 'full', artifact_origin = 'suspend'
+          WHERE sandbox_id = ANY($1)"
+    ))
+    .bind(&pinnable)
+    .execute(pool)
+    .await?;
+    insert_ready_backups(pool, &both, node).await?;
+    let casualty = insert_suspended_rows(pool, node, 1).await?;
+
+    let mut tx = pool.begin().await?;
+    let mut claimed: Vec<Uuid> = lock_unrecoverable_candidates(&mut *tx, NodeId::from_uuid(node))
+        .await?
+        .into_iter()
+        .map(|id| id.as_uuid())
+        .collect();
+    tx.rollback().await?;
+    claimed.sort();
+    let mut expected: Vec<Uuid> = unpinnable.iter().chain(&casualty).copied().collect();
+    expected.sort();
+    assert_eq!(claimed, expected);
+    Ok(())
+}
+
 /// One `EXPLAIN (FORMAT JSON)` plan node, typed so a traversal that
 /// misses the root array, the `Plan` wrapper or the `Plans` nesting isn't
 /// expressible.

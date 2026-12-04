@@ -744,7 +744,7 @@ pub fn no_newer_full_snapshot_ignoring_failed_retry(
                 AND NOT (\n\
                     {snapshot_alias}.local_artifact_id IS NOT NULL\n\
                     AND newer.state = 'failed'\n\
-                    AND newer.local_artifact_id = {snapshot_alias}.local_artifact_id\n\
+                    AND newer.local_artifact_id IS NOT DISTINCT FROM {snapshot_alias}.local_artifact_id\n\
                     AND newer.artifact_kind IS NOT DISTINCT FROM {snapshot_alias}.artifact_kind\n\
                     AND COALESCE(newer.artifact_origin, '{suspend}') =\n\
                         COALESCE({snapshot_alias}.artifact_origin, '{suspend}')\n\
@@ -897,7 +897,7 @@ pub fn restore_retry_source_snapshot_is_current(
                 AND NOT (\n\
                     {snapshot_alias}.local_artifact_id IS NOT NULL\n\
                     AND newer.state = 'failed'\n\
-                    AND newer.local_artifact_id = {snapshot_alias}.local_artifact_id\n\
+                    AND newer.local_artifact_id IS NOT DISTINCT FROM {snapshot_alias}.local_artifact_id\n\
                     AND newer.artifact_kind IS NOT DISTINCT FROM {snapshot_alias}.artifact_kind\n\
                     AND COALESCE(newer.artifact_origin, '{suspend}') =\n\
                         COALESCE({snapshot_alias}.artifact_origin, '{suspend}')\n\
@@ -1365,7 +1365,7 @@ pub fn newest_full_snapshot_unambiguous(sandbox_alias: &str) -> String {
                        AND tied.id <> source.id\n\
                        AND NOT (\n\
                            source.local_artifact_id IS NOT NULL\n\
-                           AND tied.local_artifact_id = source.local_artifact_id\n\
+                           AND tied.local_artifact_id IS NOT DISTINCT FROM source.local_artifact_id\n\
                            AND tied.artifact_kind IS NOT DISTINCT FROM source.artifact_kind\n\
                        )\n\
                 )\n\

@@ -16,7 +16,12 @@ use pplx_space_sql_locator::sql;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{RestoreCandidateRow, remote_candidates, source_candidates};
+use super::{
+    RestoreCandidateRow, remote_candidates, remote_candidates_for_selected, source_candidates,
+};
+use crate::restore_source::{
+    RestoreSourceMode, RestoreSourcePlacement, RestoreSourceSelection, select_restore_source,
+};
 
 const STORAGE_URI: &str = "s3://bucket/snapshots/sandbox/source";
 const POST_CLAIM_STORAGE_URI: &str = "s3://bucket/snapshots/sandbox/post-claim";
@@ -145,8 +150,12 @@ async fn seed(pool: &PgPool) -> TestDbResult<Seeded> {
     .execute(pool)
     .await?;
     sqlx::query(sql!(
-        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status, snapshots_enabled)
-         VALUES ($1, $2, 'suspended', TRUE)"
+        "INSERT INTO sandbox_observed_states (
+             sandbox_id, node_id, status, snapshots_enabled, runtime,
+             runtime_version, guest_os, guest_arch, state_format_name, state_format_version
+         )
+         VALUES ($1, $2, 'suspended', TRUE, 'fc', '1.15.1', 'linux', 'aarch64',
+                 'firecracker-snapshot', '9.0.0')"
     ))
     .bind(sandbox_id)
     .bind(source)
@@ -195,11 +204,29 @@ async fn each_mode_reads_its_own_source_snapshot() -> TestDbResult<()> {
     let id = seeded.sandbox_id;
 
     // Fresh: the newest snapshot is the failed one no node can load, and it
-    // also leaves the older ready copy stale.
+    // also leaves the older ready copy stale even while `sandbox_observed_states`
+    // retains loadable `9.0.0` metadata.
     assert_eq!(source_candidates(pool, id, false, false).await?, vec![]);
     assert_eq!(remote_candidates(pool, id, false, 7, false).await?, vec![]);
 
-    // Retry: the pre-claim source qualifies both legs.
+    // Retry: the pre-claim source qualifies both legs, and an incomplete retry
+    // row of that same pre-claim capture does not hide its metadata.
+    let pre_art = Uuid::now_v7();
+    let q_art = sql!(
+        "UPDATE snapshots SET local_artifact_id = $2, artifact_kind = 'full', artifact_origin = 'suspend'
+          WHERE sandbox_id = $1 AND state = 'ready'"
+    );
+    let q = sqlx::query(q_art).bind(id).bind(pre_art);
+    q.execute(pool).await?;
+    let q_ret = sql!(
+        "INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, org_id, timestamp,
+                                local_artifact_id, artifact_kind, artifact_origin)
+         SELECT $1, s.id, 'full', 'failed', $2, s.org_id, s.lifecycle_changed_at - INTERVAL '1s',
+                $3, 'full', 'suspend'
+           FROM sandboxes s WHERE s.id = $4"
+    );
+    let q = sqlx::query(q_ret).bind(Uuid::now_v7()).bind(seeded.source);
+    q.bind(pre_art).bind(id).execute(pool).await?;
     assert_eq!(
         source_candidates(pool, id, true, false).await?,
         vec![source_row.clone()]
@@ -209,6 +236,19 @@ async fn each_mode_reads_its_own_source_snapshot() -> TestDbResult<()> {
         vec![remote_row.clone()]
     );
     assert_eq!(remote_candidates(pool, id, true, 0, false).await?, vec![]);
+
+    // Unordered pre-claim history refuses both source and remote candidates.
+    let unord = insert_full_snapshot(pool, id, seeded.source, "ready", "9.0.0", -500).await?;
+    let q_gen = sql!("UPDATE snapshots SET generation = 2 WHERE id = $1");
+    sqlx::query(q_gen).bind(unord).execute(pool).await?;
+    let unord_none = insert_full_snapshot(pool, id, seeded.source, "ready", "9.0.0", -100).await?;
+    assert_eq!(source_candidates(pool, id, true, false).await?, vec![]);
+    assert_eq!(remote_candidates(pool, id, true, 7, false).await?, vec![]);
+    let q_rm = sql!("DELETE FROM snapshots WHERE id = ANY($1)");
+    sqlx::query(q_rm)
+        .bind([unord, unord_none])
+        .execute(pool)
+        .await?;
 
     // Without the post-claim attempt the ready copy is the newest, and the
     // fresh statements agree with the retry ones.
@@ -251,7 +291,50 @@ async fn each_mode_reads_its_own_source_snapshot() -> TestDbResult<()> {
     );
     assert_eq!(
         remote_candidates(pool, id, true, 7, false).await?,
-        vec![remote_row]
+        vec![remote_row.clone()]
     );
+    let (mode, place) = (RestoreSourceMode::Retry, RestoreSourcePlacement::Any);
+    let RestoreSourceSelection::Selected(sel) =
+        select_restore_source(pool, id, mode, place).await?
+    else {
+        panic!("retry must select pre-claim source");
+    };
+    let rem_sel = remote_candidates_for_selected(pool, id, &sel, 7, false).await?;
+    assert_eq!(rem_sel, vec![remote_row]);
+
+    // Local-only suspend with no `snapshots` rows falls back to `sandbox_observed_states`
+    // whether `current_local_artifact_id` is NULL or persisted as a `full` `suspend` marker.
+    let q_del_loc = sql!(
+        "DELETE FROM snapshot_storage_locations ssl USING snapshots sn
+          WHERE ssl.snapshot_id = sn.id AND sn.sandbox_id = $1"
+    );
+    sqlx::query(q_del_loc).bind(id).execute(pool).await?;
+    let q_del_sn = sql!("DELETE FROM snapshots WHERE sandbox_id = $1");
+    sqlx::query(q_del_sn).bind(id).execute(pool).await?;
+    let q_mark = sql!(
+        "UPDATE sandboxes SET current_local_artifact_id = $2,
+                current_local_artifact_kind = $3, current_local_artifact_origin = $4
+          WHERE id = $1"
+    );
+    for (marker, expected) in [
+        (None, vec![source_row.clone()]),
+        (Some(("full", "suspend")), vec![source_row]),
+        (Some(("disk", "stop")), vec![]),
+    ] {
+        let art = marker.map(|_| Uuid::now_v7());
+        let (k, o) = marker.unzip();
+        let q = sqlx::query(q_mark).bind(id).bind(art);
+        let q = q.bind(k).bind(o);
+        q.execute(pool).await?;
+        for retry in [false, true] {
+            assert_eq!(source_candidates(pool, id, retry, false).await?, expected);
+        }
+    }
+    // A markerless pre-claim failed snapshot still blocks `sandbox_observed_states` fallback on retry.
+    let q = sqlx::query(q_mark).bind(id).bind(Some(Uuid::now_v7()));
+    let q = q.bind(Some("full")).bind(Some("suspend"));
+    q.execute(pool).await?;
+    insert_full_snapshot(pool, id, seeded.source, "failed", "99.0.0", -500).await?;
+    assert_eq!(source_candidates(pool, id, true, false).await?, vec![]);
     Ok(())
 }

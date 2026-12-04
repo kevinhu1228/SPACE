@@ -12,7 +12,7 @@ use pplx_space_node_model::{NodeDrainMode, NodeDrainPhase, SubstrateKind};
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_portability::{
-    failed_repair_revert_eligibility, newest_full_snapshot_unambiguous,
+    failed_repair_capture_revert_eligibility, newest_full_capture_unambiguous,
     pod_less_drain_revert_loses_no_newer_bytes,
 };
 use pplx_space_sql_locator::sql;
@@ -110,9 +110,9 @@ static READ_GUARDS: LazyLock<String> = LazyLock::new(|| {
                 ) AS max_generation
            FROM sandboxes s
           WHERE s.id = $1",
-        eligible = failed_repair_revert_eligibility("s").eligible,
+        eligible = failed_repair_capture_revert_eligibility("s").eligible,
         loses_no_newer_bytes = pod_less_drain_revert_loses_no_newer_bytes("s"),
-        unambiguous = newest_full_snapshot_unambiguous("s"),
+        unambiguous = newest_full_capture_unambiguous("s"),
     ))
 });
 

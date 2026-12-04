@@ -19,8 +19,10 @@ use std::sync::LazyLock;
 
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_portability::{
-    current_disk_artifact_backup_ready, failed_repair_revert_eligibility,
-    restore_retry_suspended_revert_snapshot_exists, started_suspend_revert_eligibility,
+    current_disk_artifact_backup_ready, failed_repair_capture_revert_eligibility,
+    no_newer_suspend_capture, restore_order_unordered,
+    restore_retry_pinnable_revert_snapshot_exists, restore_retry_suspended_revert_capture_exists,
+    started_suspend_capture_revert_eligibility,
 };
 use pplx_space_sql_locator::sql;
 
@@ -162,11 +164,16 @@ where
 /// abandoned).
 ///
 /// Guarded on `restoring`, no evacuation marker, no active execution, and
-/// [`restore_retry_suspended_revert_snapshot_exists`]. The caller holds the
-/// sandbox row lock, which execution creation also takes, so no successor
-/// execution can appear between this proof and commit. Callers retire the
-/// execution, or confirm that none is active, earlier in this transaction.
-/// The caller must pass its open transaction.
+/// [`restore_retry_suspended_revert_capture_exists`] or
+/// [`restore_retry_pinnable_revert_snapshot_exists`]. A pinned row whose
+/// history is unordered ([`restore_order_unordered`]) or whose pinned capture
+/// isn't the newest suspend capture ([`no_newer_suspend_capture`]) isn't
+/// reverted here: clearing its pin would change or block what `suspended`
+/// restores, so it stays `restoring` until the sweeper's revert keeps the pin.
+/// The caller holds the sandbox row lock, which execution creation also takes,
+/// so no successor execution can appear between this proof and commit. Callers
+/// retire the execution, or confirm that none is active, earlier in this
+/// transaction. The caller must pass its open transaction.
 pub async fn recover_markerless_restoring_after_execution_cleanup<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
@@ -174,7 +181,10 @@ pub async fn recover_markerless_restoring_after_execution_cleanup<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    let safe_revert_snapshot = restore_retry_suspended_revert_snapshot_exists("s");
+    let safe_revert_snapshot = restore_retry_suspended_revert_capture_exists("s");
+    let pinnable_revert_snapshot = restore_retry_pinnable_revert_snapshot_exists("s");
+    let unordered = restore_order_unordered("s");
+    let pinned_newest = no_newer_suspend_capture("s", "pinned_sn");
     let query = format!(
         "UPDATE sandboxes s
                 SET lifecycle = 'suspended',
@@ -197,7 +207,22 @@ where
                      WHERE e.sandbox_id = s.id
                        AND e.active
                 )
-                AND {safe_revert_snapshot}"
+                AND ({safe_revert_snapshot} OR {pinnable_revert_snapshot})
+                AND (
+                    s.current_local_artifact_id IS NULL
+                    OR (NOT {unordered}
+                        AND EXISTS (
+                            SELECT 1
+                              FROM snapshots pinned_sn
+                             WHERE pinned_sn.sandbox_id = s.id
+                               AND pinned_sn.type = 'full'
+                               AND pinned_sn.state = 'ready'
+                               AND pinned_sn.local_artifact_id = s.current_local_artifact_id
+                               AND pinned_sn.artifact_kind IS NOT DISTINCT FROM s.current_local_artifact_kind
+                               AND COALESCE(pinned_sn.artifact_origin, 'suspend') = 'suspend'
+                               AND {pinned_newest}
+                        ))
+                )"
     );
     sqlx::query(sqlx::AssertSqlSafe(sql!(query.as_str())))
         .bind(sandbox_id)
@@ -208,7 +233,7 @@ where
 
 /// Revert an unplaced `started` row to `suspended` when no execution is
 /// active and no execution row still has a `pod_ip`, and its current suspend
-/// snapshot is still eligible ([`started_suspend_revert_eligibility`]).
+/// snapshot is still eligible ([`started_suspend_capture_revert_eligibility`]).
 /// Execution retirement clears `pod_ip`, so this does not prove that no pod
 /// ever had an IP. Writes an **inference**. Returns whether the row moved.
 ///
@@ -233,7 +258,7 @@ where
 /// Revert an unplaced `started` row to `suspended` when its active execution
 /// at `generation` is a `recovery_failed` one that tracks no pod and no newer
 /// execution is active, and its snapshot passes
-/// [`failed_repair_revert_eligibility`]. Writes an **inference**. Returns
+/// [`failed_repair_capture_revert_eligibility`]. Writes an **inference**. Returns
 /// whether the row moved.
 ///
 /// The caller holds the sandbox row lock. The `recovery_failed` execution
@@ -272,7 +297,7 @@ where
 {
     /// Built once: every input is a literal or a bind placeholder.
     static EXECUTION_RETIRED_QUERY: LazyLock<String> = LazyLock::new(|| {
-        let eligibility = started_suspend_revert_eligibility("s");
+        let eligibility = started_suspend_capture_revert_eligibility("s");
         sql!(format!(
             "WITH args AS (
                  SELECT $2::BIGINT AS generation
@@ -317,7 +342,7 @@ where
     });
     /// Built once: every input is a literal or a bind placeholder.
     static FAILED_RECOVERY_QUERY: LazyLock<String> = LazyLock::new(|| {
-        let eligibility = failed_repair_revert_eligibility("s");
+        let eligibility = failed_repair_capture_revert_eligibility("s");
         sql!(format!(
             "WITH args AS (
                  SELECT $2::BIGINT AS generation
