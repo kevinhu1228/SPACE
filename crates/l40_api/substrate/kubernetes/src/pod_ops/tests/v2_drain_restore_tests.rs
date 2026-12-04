@@ -342,5 +342,43 @@ async fn no_restore_context_is_retryable_only_under_a_v2_drain() -> TestResult {
             assert!(creates.lock().unwrap().is_empty(), "{case}");
         }
     }
+    use crate::{test_fixtures as sd, test_substrate::substrate_with_pod_cache_feed};
+    let (db, sid) = (
+        pplx_space_db_test_fixtures::pg_test_db().await?,
+        SandboxId::new(),
+    );
+    insert_suspended(&db.pool, sid).await?;
+    let (client, log) = sd::scripted_kube_client(|_| {
+        sd::kube_status(axum::http::StatusCode::NOT_FOUND, "NotFound")
+    });
+    let pn = crate::store::K8sStore::execution_pod_name(sid, 2);
+    let (k_id, k_gen) = (
+        SandboxPodKey::SandboxId.as_str(),
+        SandboxPodKey::ExecutionGeneration.as_str(),
+    );
+    let cached_pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": pn,
+            "namespace": "space",
+            "uid": "stale-uid",
+            "annotations": { k_id: sid.to_string(), k_gen: "2" }
+        },
+        "spec": { "nodeName": "w-a" },
+        "status": { "phase": "Running", "podIP": "10.0.0.77" }
+    }))?;
+    let (sub, _feed) =
+        substrate_with_pod_cache_feed(db.pool.clone(), client, 9090, vec![cached_pod], true);
+    let claim = sub.store.ensure_active_execution_claim(sid).await?;
+    let sbx = fetch_sandbox(&db.pool, sid).await?.unwrap();
+    sub.ensure_pod_exists(&sbx, None, None, Some(REMOTE_URI), Default::default())
+        .await?;
+    let row = sub.store.active_execution_status(sid).await?.unwrap();
+    let reqs = log.lock().unwrap();
+    assert!(claim.created && row.pod_uid.is_none() && row.pod_ip.is_none());
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method, axum::http::Method::GET);
+    assert_eq!(reqs[0].path, format!("/api/v1/namespaces/space/pods/{pn}"));
     Ok(())
 }

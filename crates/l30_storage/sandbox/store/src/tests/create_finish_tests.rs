@@ -149,5 +149,63 @@ async fn finalize_created_records_command_readiness_on_a_creating_row() -> TestR
             "command_ready = {command_ready}: pending is its inverse"
         );
     }
+    macro_rules! step { [$($t:tt)*] => {{ let r: TestResult = async { $($t)* }.await; r }}; }
+    step![macro_rules! ok { [$($e:expr);+ $(;)?] => { $(assert!($e);)+ }; } let Some(db) = try_pg_test_db().await? else { return Ok(()); }; let (p, sbx, iq, aq) = ( &db.pool, SandboxId::from_uuid, sql!( "INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, state, active) VALUES ($1, 1, $2, 'space', $3, $4)" ), sql!( "SELECT EXISTS(SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 1 AND active)" ), ); let (del, ins_ex, c) = ( |id, tok| async move { let mut tx = p.begin().await?; let d = create::delete_failed_create_if_unclaimed(&mut *tx, id, tok).await?; tx.commit().await.map(|()| d) }, |id, pod, st, act| { sqlx::query(iq) .bind(id) .bind(pod) .bind(st) .bind(act) .execute(p) }, insert_sandbox(p, None, "creating").await?, ); ins_ex(c, "space-sbx-claimed-g1", "creating", true).await?; ok![!del(sbx(c), None).await?; row_exists(p, c).await?; sqlx::query_scalar::<_, bool>(aq).bind(c).fetch_one(p).await?]; sqlx::query(sql!( "UPDATE sandbox_k8s_executions SET active = FALSE WHERE sandbox_id = $1" )) .bind(c) .execute(p) .await?; let (rst, tok) = (insert_sandbox(p, None, "restoring").await?, Uuid::now_v7()); sqlx::query(sql!("UPDATE sandboxes SET restore_lease_token = $1, restore_lease_expires_at = NOW() + INTERVAL '5m' WHERE id = $2")).bind(tok).bind(rst).execute(p).await?; ok![!del(sbx(rst), None).await?; row_exists(p, rst).await?; !del(sbx(rst), Some(Uuid::now_v7())).await?; del(sbx(c), None).await?; !row_exists(p, c).await?; del(sbx(rst), Some(tok)).await?; !row_exists(p, rst).await?; del(SandboxId::new(), None).await?]; for (lc, pod) in [("started", "sbx-s"), ("suspended", "sbx-u")] { let cv = insert_sandbox(p, None, lc).await?; ins_ex(cv, pod, "terminated", false).await?; ok![!del(sbx(cv), None).await?; row_exists(p, cv).await?]; } let (fin, rec_pl, cr, na, nb) = ( |id, n, l| create::finalize_created(p, sbx(id), "started", "on_node", Some(n), true, l), create::record_created_placement_if_unplaced_creating, insert_sandbox(p, None, "creating").await?, NodeId::new(), NodeId::new(), ); rec_pl(p, sbx(cr), na).await?; let (n, set, lc, pl, _) = read_placement(p, cr).await?; sqlx::query(sql!("UPDATE sandboxes SET active_node_id = $1, placement = 'on_node', placement_changed_at = NOW(), command_ready_pending = TRUE WHERE id = $2")).bind(nb).bind(cr).execute(p).await?; rec_pl(p, sbx(cr), na).await?; ok![n == Some(na); set; lc == "creating"; pl == "unplaced"; read_placement(p, cr).await? == (Some(nb), true, "creating".into(), "on_node".into(), true); !fin(cr, na, None).await?; !create::finalize_created(p, sbx(cr), "started", "unplaced", None, true, None).await?; read_placement(p, cr).await? == (Some(nb), true, "creating".into(), "on_node".into(), true); fin(cr, nb, None).await?; read_placement(p, cr).await? == (Some(nb), true, "started".into(), "on_node".into(), false); !fin(cr, na, None).await?; fin(cr, nb, None).await?]; let (rst2, tok2) = (insert_sandbox(p, None, "restoring").await?, Uuid::now_v7()); sqlx::query(sql!("UPDATE sandboxes SET restore_lease_token = $1, restore_lease_expires_at = NOW() + INTERVAL '5m', active_node_id = $2, placement = 'on_node' WHERE id = $3")).bind(tok2).bind(nb).bind(rst2).execute(p).await?; ok![!fin(rst2, na, Some(Uuid::now_v7())).await?; fin(rst2, na, Some(tok2)).await?; read_placement(p, rst2).await?.0 == Some(na); !fin(rst2, nb, Some(Uuid::now_v7())).await?]; for lc in ["failed", "quarantined"] { let id = insert_sandbox(p, None, lc).await?; rec_pl(p, sbx(id), na).await?; let (n, set, slc, ..) = read_placement(p, id).await?; assert_eq!((n, set, slc.as_str()), (None, false, lc)); } Ok(())]?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delete_failed_create_if_owned_guards_owner_and_lifecycle() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let p = &db.pool;
+    let node_a = NodeId::new();
+    let node_b = NodeId::new();
+    let ow = insert_sandbox(p, None, "creating").await?;
+    create::record_created_placement(p, SandboxId::from_uuid(ow), node_a).await?;
+    let ow_rec = crate::get(p, SandboxId::from_uuid(ow))
+        .await?
+        .expect("creating row exists");
+    let created_at = ow_rec.created_at;
+
+    let wrong_ts = (
+        created_at + time::Duration::MICROSECOND,
+        (Some(node_a), None, None),
+        None,
+        false,
+    );
+    let wrong_node = (created_at, (Some(node_b), None, None), None, false);
+    let only_failed = (created_at, (Some(node_a), None, None), None, true);
+    let matching = (created_at, (Some(node_a), None, None), None, false);
+
+    assert!(!create::create_rollback_row_matches(&ow_rec, wrong_ts));
+    assert!(!create::create_rollback_row_matches(&ow_rec, wrong_node));
+    assert!(!create::create_rollback_row_matches(&ow_rec, only_failed));
+    assert!(create::create_rollback_row_matches(&ow_rec, matching));
+
+    assert!(!create::delete_failed_create_if_owned(p, SandboxId::from_uuid(ow), wrong_ts).await?);
+    assert!(!create::delete_failed_create_if_owned(p, SandboxId::from_uuid(ow), wrong_node).await?);
+    assert!(
+        !create::delete_failed_create_if_owned(p, SandboxId::from_uuid(ow), only_failed).await?
+    );
+    assert!(row_exists(p, ow).await?);
+    assert!(create::delete_failed_create_if_owned(p, SandboxId::from_uuid(ow), matching).await?);
+    assert!(!row_exists(p, ow).await?);
+
+    let failed = insert_sandbox(p, None, "failed").await?;
+    let failed_rec = crate::get(p, SandboxId::from_uuid(failed))
+        .await?
+        .expect("failed row exists");
+    let failed_fence = (failed_rec.created_at, (None, None, None), None, true);
+    assert!(create::create_rollback_row_matches(
+        &failed_rec,
+        failed_fence
+    ));
+    assert!(
+        create::delete_failed_create_if_owned(p, SandboxId::from_uuid(failed), failed_fence)
+            .await?
+    );
+    assert!(!row_exists(p, failed).await?);
     Ok(())
 }

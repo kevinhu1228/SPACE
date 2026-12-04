@@ -367,6 +367,48 @@ async fn a_rolled_back_create_stops_counting_against_the_live_cap() -> TestResul
     cap.precheck(&alpha, SandboxId::new())
         .await
         .expect("the rolled-back create no longer counts");
+
+    let db_handle = Db::from(pool.clone());
+    let owned = SandboxId::new();
+    pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(&pool, owned, "creating").await?;
+    let owned_row = pplx_space_sandbox_store::get(&db_handle, owned)
+        .await?
+        .expect("seeded creating row");
+    assert!(
+        controller
+            .rollback_created_sandbox_fenced(
+                &db_handle,
+                owned,
+                (owned_row.created_at, (None, None, None), None, false),
+            )
+            .await
+    );
+    assert!(
+        pplx_space_sandbox_store::get(&db_handle, owned)
+            .await?
+            .is_none()
+    );
+
+    let taken_over = SandboxId::new();
+    pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(&pool, taken_over, "stopped")
+        .await?;
+    let taken_row = pplx_space_sandbox_store::get(&db_handle, taken_over)
+        .await?
+        .expect("seeded stopped row");
+    assert!(
+        !controller
+            .rollback_created_sandbox_fenced(
+                &db_handle,
+                taken_over,
+                (taken_row.created_at, (None, None, None), None, false),
+            )
+            .await
+    );
+    assert!(
+        pplx_space_sandbox_store::get(&db_handle, taken_over)
+            .await?
+            .is_some()
+    );
     Ok(())
 }
 

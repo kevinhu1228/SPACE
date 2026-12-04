@@ -86,6 +86,8 @@ async fn the_first_recorded_pod_stamps_the_execution_once() -> TestResult {
             "{case} keeps the first stamp"
         );
     }
+    macro_rules! step { [$($t:tt)*] => { $($t)* }; }
+    step![use pplx_space_sandbox_store::k8s_executions::pod_placement::claim_pod_materialization as cm; macro_rules! ok { [$($e:expr);+ $(;)?] => { $(assert!($e);)+ }; } let (st, sid, g, u_q) = (&fixture.store, sandbox_id, generation, sql!("SELECT updated_at FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = $2")); let pm = |e, u, i, n| st.persist_pod_meta((sid, (g, e), (Some(u), Some(i), Some(n), None), (None, PlacementRetryDisposition::RetryConverges))); assert!(st.claim_active_execution_pod_materialization_at(sid, g, SandboxLifecycle::Started).await?.is_some()); let pre = st.ensure_active_execution_claim(sid).await?.row; ok![materialized_at(&fixture.pool, sid, g).await? == Some(stamped); pre.pod_uid.is_none(); st.claim_active_execution_pod_materialization_at(sid, g, SandboxLifecycle::Started).await?.is_some()]; let (r_stale, mut tx, mut ts) = (pm(pre.pod_fence(), "stale", "10.90.0.8", "n0").await?, fixture.pool.begin().await?, Vec::new()); for _ in 0..2 { assert!(cm(&mut *tx, sid, g, None).await?); ts.push(sqlx::query_scalar::<_, OffsetDateTime>(u_q).bind(sid).bind(g).fetch_one(&mut *tx).await?); } tx.commit().await?; ok![r_stale.is_none(); ts[1] > ts[0]; pm((None, Some(ts[0])), "stale", "10.90.0.8", "n0").await?.is_none(); pm((None, Some(ts[1])), "u1", "10.90.0.1", "n1").await?.is_some()]; let (n_ok, n_stale, role) = (NodeId::new(), NodeId::new(), pplx_space_node_model::NodeRole::Worker); let n2_id = space_k8s_node_id("n2", role.as_str()); for (exp, u, ip, nid, n, nuid, want) in [("u1", "u2", "10.90.0.2", n_ok, "n2", "n2-uid", Some(n_ok)), ("stale", "stale", "10.90.0.9", n_stale, "n9", "n9-uid", None)] { let p = PodNodePlacement { sandbox_id: sid, node_name: n, node_uid: nuid, node_id: nid, role, address: Some("10.0.0.1"), instance_id: None }; assert_eq!(st.persist_pod_meta((sid, (g, (Some(exp), None)), (Some(u), Some(ip), Some(n), None), (Some(p), PlacementRetryDisposition::RetryConverges))).await?.and_then(|(_, p)| p), want); } let (cur, p_n2) = (st.active_execution_status(sid).await?.unwrap(), PodNodePlacement { sandbox_id: sid, node_name: "n2", node_uid: "n2-w-uid", node_id: n2_id, role, address: Some("10.0.0.2"), instance_id: None }); let (adopt_n2, sbx_p) = (st.persist_pod_meta((sid, (g, (Some("u2"), None)), (Some("u3"), Some("10.90.0.4"), Some("n2"), None), (Some(p_n2), PlacementRetryDisposition::RetryConverges))).await?, sqlx::query_as::<_, (Option<NodeId>, Option<NodeId>, String)>(sql!("SELECT active_node_id, target_node_id, placement FROM sandboxes WHERE id = $1")).bind(sid).fetch_one(&fixture.pool).await?); ok![cur.pod_uid.as_ref().map(|u| u.as_str()) == Some("u2"); cur.pod_ip.as_deref() == Some("10.90.0.2"); cur.current_node_id == Some(n_ok); cur.placed_worker_node().is_none(); cur.k8s_node_name.as_deref() == Some("n2"); adopt_n2.and_then(|(_, p)| p) == Some(n2_id); sbx_p == (Some(n2_id), Some(n2_id), "on_node".to_string()); st.active_execution_status(sid).await?.unwrap().placed_worker_node().as_deref() == Some("n2"); pm((Some("u3"), None), "u3", "10.90.0.5", "n2").await?.is_some(); st.active_execution_status(sid).await?.unwrap().pod_ip.as_deref() == Some("10.90.0.5")];];
     Ok(())
 }
 
@@ -401,13 +403,15 @@ async fn confirmed_node_addresses_follow_the_recorded_pod() -> TestResult {
         .await?
         .row
         .generation;
-    let materialize = |pod_uid| {
+    let c1 = fixture.store.ensure_active_execution_claim(sandbox_id);
+    let ts1 = c1.await?.row.updated_at;
+    let materialize = |ts, pod_uid, pod_ip| {
         fixture.store.persist_materialized_pod_metadata(
             sandbox_id,
-            generation,
+            (generation, ts),
             SandboxLifecycle::Started,
             Some(pod_uid),
-            None,
+            pod_ip,
             None,
         )
     };
@@ -419,7 +423,7 @@ async fn confirmed_node_addresses_follow_the_recorded_pod() -> TestResult {
     };
     let row = || execution_state(&fixture.pool, sandbox_id, generation);
 
-    materialize("first-pod").await?;
+    assert!(materialize(ts1, "first-pod", None).await?.is_some());
     assert!(record("first-pod", "10.0.0.1").await?);
     assert!(record("first-pod", "10.0.0.1").await?);
     assert!(!record("first-pod", "10.0.0.9").await?);
@@ -453,7 +457,8 @@ async fn confirmed_node_addresses_follow_the_recorded_pod() -> TestResult {
     assert!(!record("first-pod", "10.0.0.1").await?);
     assert!(!record("second-pod", "10.0.0.2").await?);
 
-    materialize("second-pod").await?;
+    macro_rules! step { [$($t:tt)*] => { $($t)* }; }
+    step![let ts2 = fixture.store.ensure_active_execution_claim(sandbox_id).await?.row.updated_at; assert!(materialize(ts1, "first-pod", Some("10.0.0.1")).await?.is_none() && materialize(ts2, "second-pod", None).await?.is_some() && materialize(ts2, "second-pod", Some("10.0.0.2")).await?.is_some() && materialize(ts1, "first-pod", Some("10.0.0.1")).await?.is_none() && materialize(ts2, "second-pod", Some("10.0.0.9")).await?.is_none() && row().await? == ("running".into(), Some("10.0.0.2".into())));];
     assert!(!record("first-pod", "10.0.0.1").await?);
     assert!(record("second-pod", "10.0.0.2").await?);
     Ok(())
@@ -472,11 +477,13 @@ async fn a_late_confirmation_does_not_undo_a_committed_suspend() -> TestResult {
         .await?
         .row
         .generation;
+    let c0 = fixture.store.ensure_active_execution_claim(sandbox_id);
+    let claim_ts = c0.await?.row.updated_at;
     fixture
         .store
         .persist_materialized_pod_metadata(
             sandbox_id,
-            generation,
+            (generation, claim_ts),
             SandboxLifecycle::Started,
             Some("suspending-pod"),
             None,
@@ -532,7 +539,7 @@ async fn a_late_confirmation_does_not_undo_a_committed_suspend() -> TestResult {
         .store
         .persist_materialized_pod_metadata(
             sandbox_id,
-            generation,
+            (generation, claim_ts),
             SandboxLifecycle::Suspending,
             Some("suspending-pod"),
             None,

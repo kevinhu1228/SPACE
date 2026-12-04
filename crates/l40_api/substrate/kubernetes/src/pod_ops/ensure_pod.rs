@@ -503,7 +503,7 @@ impl KubernetesSubstrate {
         // `has_required_source_pin` is false once a prior retry already
         // re-drove cross-node, so this converges without looping.
         if !claim.created && suspend_restore_storage_uri.is_some() {
-            let existing_pod = match self.lookup_sandbox_pod(&pod_name) {
+            let mut existing_pod = match self.lookup_sandbox_pod(&pod_name) {
                 Some(existing) => Some(existing),
                 // Cache miss on a *persisted* claim (`created`: pod_uid set,
                 // pod_ip NULL): the pod exists on the apiserver, but a retry can
@@ -540,37 +540,17 @@ impl KubernetesSubstrate {
             // (`LocalOnlyRestoreNowPortable` -> replace) on the next attempt;
             // skipping it would strand that pod behind the create-in-flight
             // return for the full stale-create age instead.
-            if let Some(existing) = existing_pod
-                .as_ref()
-                .filter(|existing| !existing.has_required_source_pin())
-                .filter(|existing| {
-                    execution_pod_create_in_flight(claim.row.state)
-                        && pod_matches_execution_generation(
-                            existing,
-                            sandbox.id,
-                            claim.row.generation,
-                        )
-                })
-            {
-                self.remember_pod_node_placement(
-                    sandbox.id,
-                    existing,
-                    PlacementRetryDisposition::RetryConverges,
-                )
-                .await?;
-                let pod_ip = assigned_pod_ip(existing)?.map(|ip| ip.to_string());
-                if self
-                    .store
-                    .persist_pod_metadata(
-                        sandbox.id,
-                        claim.row.generation,
-                        existing.uid(),
-                        pod_ip.as_deref(),
-                        existing.client_id().as_ref(),
-                    )
-                    .await?
-                    .is_none()
-                {
+            let inf = execution_pod_create_in_flight(claim.row.state);
+            let lv = |p: &SandboxPodView| !p.is_deleting() && terminal_pod_phase(p).is_none();
+            let mg = |p: &_| pod_matches_execution_generation(p, sandbox.id, claim.row.generation);
+            let um = |p: &SandboxPodView| !p.has_required_source_pin() && lv(p) && mg(p);
+            if inf && existing_pod.as_deref().is_some_and(um) {
+                let r = fetch_sandbox_pod_uncached(&self.k8s, &pod_name).await;
+                existing_pod = r.map_err(|e| kube_error_for_substrate("verify restore pod", e))?;
+            }
+            if let Some(existing) = existing_pod.as_ref().filter(|p| inf && um(p)) {
+                let f = (claim.row.generation, claim.row.pod_fence());
+                if !self.rem_conv_meta((sandbox.id, f, existing)).await? {
                     tracing::warn!(
                         sandbox_id = %sandbox.id,
                         generation = claim.row.generation,
@@ -615,13 +595,15 @@ impl KubernetesSubstrate {
                     // only a pointer, not the re-drive sub-future. The re-drive
                     // itself re-verifies the pod with an authoritative GET
                     // before any teardown.
+                    let u = existing_pod.as_deref().and_then(SandboxPodView::uid);
+                    let src = (suspend_restore_source_node, u);
                     let redriven =
                         Box::pin(self.redrive_unschedulable_restore_cross_node_recorded(
                             crate::metrics::sandbox::restore::RedrivePath::Retry,
                             &sandbox,
                             &claim,
                             claim_lifecycle,
-                            suspend_restore_source_node,
+                            src,
                             suspend_restore_storage_uri,
                             restore_lease_token,
                             pod_client.as_ref(),
@@ -642,9 +624,12 @@ impl KubernetesSubstrate {
                     match redriven {
                         RedriveOutcome::Redriven(cross_node_pod) => {
                             keep_live(live);
-                            self.remember_pod_node_placement(
+                            let g = claim.row.generation;
+                            let exp = cross_node_pod.uid().map(|u| (g, (Some(u), None), Some(u)));
+                            self.rem_exec_place(
                                 sandbox.id,
                                 &cross_node_pod,
+                                exp,
                                 PlacementRetryDisposition::RetryConverges,
                             )
                             .await?;
@@ -767,25 +752,8 @@ impl KubernetesSubstrate {
                     }
                     reason.to_string()
                 } else {
-                    self.remember_pod_node_placement(
-                        sandbox.id,
-                        existing,
-                        PlacementRetryDisposition::RetryConverges,
-                    )
-                    .await?;
-                    let pod_ip = assigned_pod_ip(existing)?.map(|ip| ip.to_string());
-                    if self
-                        .store
-                        .persist_pod_metadata(
-                            sandbox.id,
-                            claim.row.generation,
-                            existing.uid(),
-                            pod_ip.as_deref(),
-                            existing.client_id().as_ref(),
-                        )
-                        .await?
-                        .is_none()
-                    {
+                    let f = (claim.row.generation, claim.row.pod_fence());
+                    if !self.rem_conv_meta((sandbox.id, f, existing)).await? {
                         tracing::warn!(
                             sandbox_id = %sandbox.id,
                             generation = claim.row.generation,
@@ -974,26 +942,8 @@ impl KubernetesSubstrate {
                         }
                     }
                 } else {
-                    let _ = self
-                        .remember_pod_node_placement(
-                            sandbox.id,
-                            &existing,
-                            PlacementRetryDisposition::RetryConverges,
-                        )
-                        .await?;
-                    let pod_ip = assigned_pod_ip(&existing)?.map(|ip| ip.to_string());
-                    if self
-                        .store
-                        .persist_pod_metadata(
-                            sandbox.id,
-                            claim.row.generation,
-                            existing.uid(),
-                            pod_ip.as_deref(),
-                            existing.client_id().as_ref(),
-                        )
-                        .await?
-                        .is_none()
-                    {
+                    let f = (claim.row.generation, claim.row.pod_fence());
+                    if !self.rem_conv_meta((sandbox.id, f, &existing)).await? {
                         tracing::warn!(
                             sandbox_id = %sandbox.id,
                             generation = claim.row.generation,
@@ -1173,15 +1123,15 @@ impl KubernetesSubstrate {
             return Err(error);
         }
 
-        if !self
+        let Some(claim_updated_at) = self
             .store
-            .claim_active_execution_pod_materialization(
+            .claim_active_execution_pod_materialization_at(
                 sandbox.id,
                 claim.row.generation,
                 claim_lifecycle,
             )
             .await?
-        {
+        else {
             tracing::debug!(
                 sandbox_id = %sandbox.id,
                 pod_name = %claim.row.pod_name,
@@ -1189,7 +1139,7 @@ impl KubernetesSubstrate {
                 "skipping Kubernetes sandbox pod create for replaced execution generation"
             );
             return Ok(());
-        }
+        };
 
         // From the POST on, the apiserver may commit the pod even if this
         // future is cancelled, so a drop lets the member lapse instead.
@@ -1320,7 +1270,7 @@ impl KubernetesSubstrate {
             .store
             .persist_materialized_pod_metadata(
                 sandbox.id,
-                claim.row.generation,
+                (claim.row.generation, claim_updated_at),
                 claim_lifecycle,
                 pod.uid(),
                 pod_ip.as_deref(),
@@ -1337,13 +1287,11 @@ impl KubernetesSubstrate {
                         generation = claim.row.generation,
                         "deleting Kubernetes sandbox pod created after materialization ownership was revoked"
                     );
-                    self.delete_pod_and_forget_tracking(
-                        sandbox.id,
-                        &claim.row.pod_name,
-                        claim.row.generation,
-                        PodTrackingCleanupCause::ExplicitTeardown,
-                    )
-                    .await?;
+                    let r = &claim.row;
+                    let k = (sandbox.id, r.pod_name.as_str(), r.generation);
+                    let own = (restore_lease_token, r.activation_attempt_id);
+                    let a = ((k, Some(claim_lifecycle)), &*pod, claim_updated_at, own);
+                    self.del_revoked_pod(a).await?;
                 }
                 return Ok(());
             }
@@ -1354,6 +1302,12 @@ impl KubernetesSubstrate {
                          materialization metadata was not persisted",
                         claim.row.pod_name
                     )));
+                }
+                let inf = SubstrateError::restore_in_flight;
+                match self.live_pod_tracked(sandbox.id, pod.uid()).await {
+                    Ok(true) => return Ok(()),
+                    Err(se) => return Err(inf(format!("{error}; {se}"))),
+                    Ok(false) => {}
                 }
                 let Some(pod_uid) = pod.uid() else {
                     return Err(SubstrateError::restore_in_flight(format!(
@@ -1453,7 +1407,7 @@ impl KubernetesSubstrate {
                         &sandbox,
                         &claim,
                         claim_lifecycle,
-                        suspend_restore_source_node,
+                        (suspend_restore_source_node, placement_pod.uid()),
                         suspend_restore_storage_uri,
                         restore_lease_token,
                         pod_client.as_ref(),
@@ -1530,10 +1484,13 @@ impl KubernetesSubstrate {
             crate::metrics::sandbox::restore::placement_directed(sample);
         }
 
+        let (g, u) = (claim.row.generation, placement_pod.uid());
+        let exp = u.map(|u| (g, (Some(u), None), Some(u)));
         let _ = self
-            .remember_pod_node_placement(
+            .rem_exec_place(
                 sandbox.id,
                 &placement_pod,
+                exp,
                 PlacementRetryDisposition::RetryConverges,
             )
             .await?;
