@@ -111,6 +111,9 @@ because disabling it by mistake would leave every create queued forever.
 | `SPACE_SNAPSHOT_RETENTION_SWEEPER_ENABLED` | off | |
 | `SPACE_SNAPSHOT_RETENTION_SWEEPER_DRY_RUN` | off | When on, the sweeper scans and reports what it would prune, but deletes nothing. Set it with `ENABLED` to observe a new environment before pruning. Accepts `true`/`1`/`yes`/`on` and their negations, ignoring case and surrounding spaces; any other value, empty included, keeps dry run on and logs a warning. |
 | `SPACE_SNAPSHOT_RETENTION_SWEEPER_KEEP_N`, `SPACE_SNAPSHOT_RETENTION_SWEEPER_MAX_PER_TICK` | built-in | |
+| `SPACE_IDLE_DELETE_ENABLED` | off | Deletes suspended sandboxes whose auto-lifecycle policy has a `delete` stage after a `suspend` stage, once the sandbox has stayed suspended for the delete stage's delay. Each delete is refused if the sandbox was restored or has work queued. Enable with `SPACE_IDLE_DELETE_DRY_RUN` first. |
+| `SPACE_IDLE_DELETE_DRY_RUN` | off | When on, the idle-delete reconciler counts and logs due sandboxes without enqueueing deletes. Uses the same safe-mode flag rules as `SPACE_SNAPSHOT_RETENTION_SWEEPER_DRY_RUN`. |
+| `SPACE_IDLE_DELETE_MAX_PER_TICK` | 100 | Tops the `DeleteSandbox` operation queue (queued and running, across all callers) up to at most this count per tick, yielding to user deletes (ceiling 10,000). |
 | `SPACE_ADMIN_AUDIT_RETENTION_GRACE_SECS` | 30 days | The retention loops themselves always run. |
 | `SPACE_ADMIN_AUDIT_RETENTION_MAX_RECORDS` | 100,000 | Row cap applied regardless of age; raise it to keep more history (ceiling 10,000,000). |
 | `SPACE_TEMPLATE_PUBLISH_RESERVED_NAMES` | empty | Extra template names reserved for operator publication, in addition to `seed` and `code-runtime`. |

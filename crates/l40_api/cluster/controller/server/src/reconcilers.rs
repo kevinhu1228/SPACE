@@ -109,6 +109,7 @@ use crate::data_plane_session_retention;
 use crate::drained_node_terminator;
 use crate::environment_edge_recompute;
 use crate::failed_restorable_repair;
+use crate::idle_delete;
 use crate::kube_node_sync;
 use crate::lost_started_sandboxes;
 use crate::node_drain;
@@ -632,6 +633,17 @@ pub async fn run_reconcilers(
             "snapshot-retention-sweeper reconciler is disabled \
              (SPACE_SNAPSHOT_RETENTION_SWEEPER_ENABLED unset); skipping AWS SDK init"
         );
+    }
+
+    let idle_delete_config = idle_delete::ReconcilerConfig::from_env();
+    if idle_delete_config.enabled {
+        handles.push(tokio::spawn(idle_delete::run_with_pool(
+            idle_delete_config,
+            pool.clone(),
+            shutdown_token.child_token(),
+        )));
+    } else {
+        tracing::info!("idle-delete reconciler is disabled (SPACE_IDLE_DELETE_ENABLED unset)");
     }
 
     // Transient-lifecycle sweeper: cluster-wide backstop that bounds the
