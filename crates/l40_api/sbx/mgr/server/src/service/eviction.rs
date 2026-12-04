@@ -1694,7 +1694,11 @@ impl SandboxManagerService {
                 )
             }
             crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded => {
-                let expected_generation = requested_generation.expect("validated above");
+                let Some(expected_generation) = requested_generation else {
+                    return Err(Status::invalid_argument(
+                        "execution_generation is required for EXECUTION_SUPERSEDED",
+                    ));
+                };
                 let state = match row.state.unowned() {
                     Some(state @ (SandboxState::Started | SandboxState::Paused)) => state,
                     _ => {
